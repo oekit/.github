@@ -222,6 +222,42 @@ def _num_eq(v, want: float) -> bool:
         return False
 
 
+# #1 Module 字段里允许出现、但不属于矩阵模块的选项（基建仓 + 兜底）。
+# 字段选项与矩阵/基建的对账门禁见 check_module_options（#67）。
+EXTRA_MODULE_OPTIONS = {"meta", "matrix-tools", ".github", "oekit", "oekit.github.io"}
+
+
+def check_module_options(fields: dict) -> list[str]:
+    """#1 的 Module 字段**选项模板** vs 矩阵真相源（#67）。
+
+    为什么必须有：同步器 `infer_module()` 推出来的模块名若不在字段选项里，
+    旧实现会**静默降级写成 meta**（日志还打印意图值 `mod:meta→authx`）⇒
+    板上 62 行永远 meta、审计永远红、同步器永远修不好自己。
+    选项模板与矩阵的差集必须显式暴露，不能靠「写的时候兜底一下」。
+
+    反向也管：字段里多出、矩阵里没有的选项必须显式登记（基建仓见
+    EXTRA_MODULE_OPTIONS），否则是陈旧选项（改名/删模块的残留）。
+    """
+    f = fields.get("Module")
+    if not f or "options" not in f:
+        return ["#1 Module 字段读不到选项（判不了——不能当成「模板没漂移」）"]
+    have = {o.get("name") for o in (f.get("options") or [])}
+    modules, _nested, _src = SP.load_truth()
+    expected = set(modules) | EXTRA_MODULE_OPTIONS
+    problems: list[str] = []
+    missing = sorted(expected - have)
+    extra = sorted(have - expected)
+    if missing:
+        problems.append(
+            f"#1 Module 字段缺选项 {missing}：矩阵/基建仓有、字段没有 ⇒ "
+            f"同步器会静默降级写 meta（#67）")
+    if extra:
+        problems.append(
+            f"#1 Module 字段多出选项 {extra}：矩阵已无 ⇒ 删掉，或加进 "
+            f"board_audit.EXTRA_MODULE_OPTIONS 显式登记")
+    return problems
+
+
 def check_version_structure(rows: list[dict]) -> tuple[list[str], list[str]]:
     """#2 版本大盘的**结构**列：行集合 / Parent / Layer / 序号。
 
@@ -482,6 +518,9 @@ def check_board(num: int, kind: str | None, label: str) -> tuple[list[str], list
     warnings: list[str] = []
     proj, fields, views, rows = load_board(num)
     content = [r for r in rows if r["type"] != "DRAFT_ISSUE"]
+
+    if num == 1:
+        problems.extend(check_module_options(fields))
 
     # 1) 行数：板上 vs org 真实条目
     if kind:

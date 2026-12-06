@@ -1336,6 +1336,18 @@ def sync_issue_board(apply: bool, force_reorder: bool = False) -> None:
         print("  (dry-run)")
         return
 
+    # 预检：推导出来的模块名必须在 Module 字段选项里（#67）。
+    # 旧实现遇到缺选项时**静默降级写 meta**（日志还打印意图值）⇒ 板上 62 行
+    # 永远 meta、审计永远红、同步器永远修不好自己。字段模板与矩阵漂了 ⇒ 报错判红。
+    wanted_mods = {a["want_mod"] for a in adds if a.get("want_mod")}
+    wanted_mods |= {s["mod"] for s in syncs if s.get("mod")}
+    unknown_mods = sorted(wanted_mods - set(mod_opts))
+    if unknown_mods:
+        print(f"❌ Module 字段缺选项：{unknown_mods} —— 字段模板与矩阵/仓名漂移了")
+        print("   修法：给 Project 的 Module 字段补上这些选项（或回滚矩阵改动）；"
+              "不许静默降级写 meta（sync-projects #67）")
+        raise SystemExit(1)
+
     def assign(iid: str, status: str, kind: str | None, mod: str | None) -> None:
         if status in status_opts:
             set_field_safe(proj["id"], iid, status_id, option_id=status_opts[status])
@@ -1343,10 +1355,6 @@ def sync_issue_board(apply: bool, force_reorder: bool = False) -> None:
             set_field_safe(proj["id"], iid, kind_id, option_id=kind_opts[kind])
         if mod and mod in mod_opts and mod_id:
             set_field_safe(proj["id"], iid, mod_id, option_id=mod_opts[mod])
-        elif mod and mod_id:
-            # 模板里没有的模块名，落 meta，避免整列空着
-            if "meta" in mod_opts:
-                set_field_safe(proj["id"], iid, mod_id, option_id=mod_opts["meta"])
 
     for a in adds:
         iid = add_url_safe(proj["id"], a["url"])
@@ -1583,7 +1591,7 @@ def sync_pr_board(apply: bool, force_reorder: bool = False) -> None:
 # 副本兜底（CI 里只 checkout 了本仓），并且**比对两份是否一致**——不一致就显式
 # 告警，把「静默少数据」变成「显式漂移」。
 _FALLBACK_MODULES = [
-    "pkg", "concurrency", "logx", "core", "kitx",
+    "pkg", "concurrency", "logx", "core", "authx",
     "metrics", "tracing", "registry",
     "data", "gormx", "redisx", "etcdx", "httpx", "network", "timertask",
     "middleware", "k8s",
@@ -1605,7 +1613,7 @@ _FALLBACK_NESTED = [
 # 取自站点 docs/index.md 的「能力层」分组：基础库→基础、数据访问→数据、
 # 通信·服务治理→网络/治理、应用引导·框架生态→服务（workflow→工具、示例→示例）。
 LAYER_BY_MODULE = {
-    "pkg": "基础", "concurrency": "基础", "core": "基础", "kitx": "基础",
+    "pkg": "基础", "concurrency": "基础", "core": "基础", "authx": "基础",
     "logx": "基础", "metrics": "基础", "tracing": "基础",
     "data": "数据", "gormx": "数据", "redisx": "数据", "etcdx": "数据",
     "timertask": "数据",
