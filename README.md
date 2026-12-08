@@ -161,7 +161,7 @@ gh auth refresh -s project
 oekit org 共享的 Go CodeQL 静态安全分析 reusable workflow：默认使用 `security-extended` 查询套件，通过 `manual` 模式构建根模块及全部嵌套子模块。
 
 - **仅 `schedule` + `workflow_dispatch` 触发**（由调用方仓的 `.github/workflows/codeql.yml` 声明），**绝不进 PR 门禁**，避免外部查询集升级导致全矩阵 PR 慢性红。
-- **首批覆盖**：`pkg` / `authx` / `logx` / `httpx` 四个安全敏感原语仓已接入并完成首轮基线扫描与告警处置。
+- **全矩阵覆盖**：全部 **23/23 Go 模块仓** 均已部署错峰定时 `codeql.yml`（`pkg` / `authx` / `logx` / `httpx` 首轮基线扫描与告警处置已达 0 open alerts）。
 
 | input | 默认 | 说明 |
 |---|---|---|
