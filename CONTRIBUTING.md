@@ -65,6 +65,11 @@
   - CHANGELOG
 - 嵌套模块（如 `logx/hlog`、`bootstrap/obs`）各自独立 tag，在版本大盘的 **Nested** 列注明。
 
+## API 生命周期治理
+
+- 模块仓通过根目录 `api-lifecycle.yaml` 声明公开 API 的稳定性分层与废弃策略（目前已有 **9/23 仓** 接入），完整规范与接入方式见单源口径书：[api-lifecycle-guide.md](https://github.com/oekit/matrix-tools/blob/main/docs/api-lifecycle-guide.md)。
+- 生命周期门禁支持 **嵌套模块边界** 校验与 `--check-compat-doc`（兼容性文档一致性检查）；涉及公开 API 变更或废弃时，请同步更新 `api-lifecycle.yaml` 与对应兼容说明。
+
 ## 矩阵卫生
 
 以下会被 [矩阵健康](https://github.com/orgs/oekit/projects/3) 和 `matrix-tools` 周巡检盯住：
