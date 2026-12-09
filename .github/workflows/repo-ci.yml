@@ -57,6 +57,29 @@ jobs:
         run: |
           python3 scripts/board_query.py --help >/dev/null
           python3 scripts/board_query.py --selftest
+      # 跨仓一致性判据：「什么算瞬时」在两个仓里必须**逐条一致**。
+      # 两端（点名）：oekit/.github/scripts/sync-projects.py ↔
+      #              oekit/matrix-tools/scripts/ghsafe.py
+      #
+      # 为什么要有：2026-12-09 实测 12 个仓 main 的「即时入板」全红，红因一致是
+      # 「主配额耗尽」——而两个仓当时对「什么算瞬时」有两套标准（.github 只认
+      # secondary rate limit、matrix-tools 认 rate limit）⇒ 同一份故障得到两种处置
+      # （一个重试、一个直接红）⇒ 这道判据把「口径一致」从注释里的承诺变成事实。
+      #
+      # ⚠️ 判据要读**对端仓的真实文件** ⇒ 必须克隆对端；克隆不到 = 判不了
+      #    ⇒ **判不了 ≠ 通过** ⇒ 下面用 set -euo pipefail 让克隆失败直接红。
+      - name: Clone matrix-tools（跨仓瞬时口径一致性判据需要对端仓的真实文件）
+        run: |
+          set -euo pipefail
+          rm -rf "${{ runner.temp }}/matrix-tools"
+          git clone --quiet --depth 1 https://github.com/oekit/matrix-tools.git "${{ runner.temp }}/matrix-tools"
+      - name: 跨仓瞬时口径一致性（sync-projects.py ↔ matrix-tools/ghsafe.py）
+        env:
+          OEKIT_GHSAFE_PATH: ${{ runner.temp }}/matrix-tools/scripts/ghsafe.py
+        run: |
+          set -euo pipefail
+          python3 scripts/transient_parity.py --ghsafe "$OEKIT_GHSAFE_PATH"
+          python3 scripts/transient_parity.py --selftest
 
   # changelog_check 规则 3 的自测：**只在本仓跑**（规则本体在本仓，
   # 别仓只是调用它 ⇒ 自测跟着本体走）。
