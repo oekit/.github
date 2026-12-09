@@ -1692,27 +1692,34 @@ def sync_pr_board(apply: bool, force_reorder: bool = False) -> None:
 # 副本兜底（CI 里只 checkout 了本仓），并且**比对两份是否一致**——不一致就显式
 # 告警，把「静默少数据」变成「显式漂移」。
 _FALLBACK_MODULES = [
-    "pkg", "concurrency", "logx", "core", "authx",
-    "metrics", "tracing", "registry",
-    "data", "gormx", "redisx", "etcdx", "httpx", "network", "timertask",
-    "middleware", "k8s",
-    "nns", "nns-endpoint",
-    "bootstrap", "hertz", "kitex", "workflow", "kitex-examples",
+    "pkg", "concurrency", "logx", "core", "authx", "metrics", "tracing",
+    "registry", "gormx", "redisx", "etcdx", "data", "httpx", "network",
+    "timertask", "middleware", "k8s", "nns", "nns-endpoint", "bootstrap",
+    "hertz", "kitex", "workflow",
 ]
 
 # 嵌套模块：(父仓, 仓内路径) —— 与 matrix.py 的 NESTED_MODULES 同构。
 # 注意 kitex 有一条**多层**路径：observability/tracing/instrumentation/kitexotel。
 _FALLBACK_NESTED = [
-    ("bootstrap", "nacos"), ("bootstrap", "obs"),
-    ("logx", "sink"), ("logx", "hlog"), ("logx", "hertzlog"), ("logx", "kitexlog"),
-    ("timertask", "redis"),
-    ("registry", "nacosimpl"), ("registry", "nacos"),
-    ("kitex", "observability/tracing/instrumentation/kitexotel"), ("kitex", "istio"),
+    ("bootstrap", "nacos"), ("bootstrap", "obs"), ("logx", "sink"),
+    ("logx", "hlog"), ("logx", "hertzlog"), ("logx", "kitexlog"),
+    ("timertask", "redis"), ("nns", "nacos"), ("registry", "nacosimpl"),
+    ("registry", "nacos"),
+    ("kitex", "observability/tracing/instrumentation/kitexotel"),
+    ("kitex", "istio"), ("kitex", "cmd/thrift2openapi"),
+    ("tracing", "gormotel"), ("tracing", "redisotel"),
+    ("core", "transport/hertzbridge"), ("hertz", "crudh"),
+    ("hertz", "validatorh"), ("hertz", "health/redischeck"),
+    ("hertz", "render"), ("hertz", "hertzotel"), ("hertz", "hertztracer"),
+    ("kitex", "nacosgov"),
 ]
 
 # 主模块默认 Layer（新行落板时用；嵌套行继承父级）。
 # 取自站点 docs/index.md 的「能力层」分组：基础库→基础、数据访问→数据、
-# 通信·服务治理→网络/治理、应用引导·框架生态→服务（workflow→工具、示例→示例）。
+# 通信·服务治理→网络/治理、应用引导·框架生态→服务（workflow→工具）。
+#
+# ⚠️ **kitex-examples 已退出矩阵**（matrix.py 的 MODULES 里没有了）⇒ 从 Layer 表清掉。
+# 留着它 ⇒ 一条永远建不出行的幽灵条目（矩阵里没有的模块不该占层位）。
 LAYER_BY_MODULE = {
     "pkg": "基础", "concurrency": "基础", "core": "基础", "authx": "基础",
     "logx": "基础", "metrics": "基础", "tracing": "基础",
@@ -1722,7 +1729,7 @@ LAYER_BY_MODULE = {
     "registry": "治理", "nns": "治理", "nns-endpoint": "治理",
     "middleware": "服务", "bootstrap": "服务", "hertz": "服务", "kitex": "服务",
     "k8s": "服务",
-    "workflow": "工具", "kitex-examples": "示例",
+    "workflow": "工具",
 }
 
 
