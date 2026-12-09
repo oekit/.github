@@ -38,6 +38,7 @@ oekit 是 **开源 Go 模块矩阵**，各仓独立 SemVer 发版。
 ## 依赖与扫描
 
 - 共享 CI 已启用 `govulncheck`（非阻塞报告）；模块侧若发现 **可利用的传递依赖漏洞**，请按上述渠道报。
+- 共享 Go CodeQL 定时扫描（`oekit/.github/.github/workflows/codeql-go.yml`）默认使用 `security-extended` 查询套件，采用 schedule-only（`schedule` + `workflow_dispatch`，不阻塞 PR）策略，覆盖根模块及嵌套子模块；全矩阵 **23/23 Go 模块仓** 均已部署错峰定时扫描（首批 4 个安全敏感原语仓 `pkg` / `authx` / `logx` / `httpx` 已完成首轮基线扫描与告警清零）。
 - `matrix-tools` 周巡检会抓安装行/版本漂移；安全相关回移请同时开一条普通 issue 跟踪（可不含细节），挂到 [Issue 大盘](https://github.com/orgs/oekit/projects/1) 留痕。
 
 ## 密钥与凭据

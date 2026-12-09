@@ -156,6 +156,18 @@ gh auth refresh -s project
 | `govulncheck` | `true` | 漏洞扫描（pin v1.9.0）——**非阻塞报告**。扫描器自身要求 go≥1.26：pin≥1.26 的仓正常出报告，1.24/1.25 仓显示黄色注解但不阻塞；转阻塞门禁需先统一工具链（go 版本升级暂缓中）|
 | `tidy-check` | `true` | `go mod tidy -diff` 门禁（含嵌套子模块），检测 go.mod/go.sum 漂移（指向已删 tag 的版本地板、旧 import 路径等）|
 
+### `codeql-go.yml` — Go 静态安全分析（定时）
+
+oekit org 共享的 Go CodeQL 静态安全分析 reusable workflow：默认使用 `security-extended` 查询套件，通过 `manual` 模式构建根模块及全部嵌套子模块。
+
+- **仅 `schedule` + `workflow_dispatch` 触发**（由调用方仓的 `.github/workflows/codeql.yml` 声明），**绝不进 PR 门禁**，避免外部查询集升级导致全矩阵 PR 慢性红。
+- **全矩阵覆盖**：全部 **23/23 Go 模块仓** 均已部署错峰定时 `codeql.yml`（`pkg` / `authx` / `logx` / `httpx` 首轮基线扫描与告警处置已达 0 open alerts）。
+
+| input | 默认 | 说明 |
+|---|---|---|
+| `go-version` | `'1.26'` | setup-go 语义 |
+| `queries` | `'security-extended'` | CodeQL 查询套件 |
+
 ### `python-ci.yml` — Python 统一 CI 门禁
 
 与 `go-ci.yml` 对称的 Python 侧门禁，供规则仓/工具仓（`matrix-tools` 等）引用。
@@ -255,6 +267,7 @@ jobs:
 
 ```
 .github/workflows/go-ci.yml              # 共享 reusable workflow（Go 门禁规则本体）
+.github/workflows/codeql-go.yml          # 共享 reusable workflow（Go CodeQL 定时静态安全扫描）
 .github/workflows/python-ci.yml          # 共享 reusable workflow（Python 门禁规则本体）
 .github/workflows/issue-auto-assign.yml  # 新 issue 自动分配（可 reusable）
 .github/workflows/repo-ci.yml            # 规则仓自身 CI（薄调用层 → python-ci.yml）
@@ -289,4 +302,5 @@ templates/dependabot-gomod.yml           # 模块仓 dependabot 模板
 - **版本号只能前进**：结构重置（历史清空）必须换新版本号段（哪怕大跳版），不得复用旧版本号——hertz v0.5.1 重置事故的直接教训。
 - **tag 推送即门禁**：各仓 ci.yml 已加 `tags: ['v*']` 触发，tag 推送时完整跑 tidy/build/test/CHANGELOG 一致性检查（发版后亮红 = 立即处置，而不是等消费方报 checksum mismatch）。
 - **嵌套模块同 train 发版**：用 matrix-tools `scripts/release_train.py`（ls-remote 查重/tidy/build/CHANGELOG 四道前置，全部通过才打 tag）。
+- **API 生命周期门禁**：已接入仓通过根目录 `api-lifecycle.yaml` 声明稳定/实验/废弃 API 边界，门禁口径与接入指引见单源口径书 [`matrix-tools/docs/api-lifecycle-guide.md`](https://github.com/oekit/matrix-tools/blob/main/docs/api-lifecycle-guide.md)。
 

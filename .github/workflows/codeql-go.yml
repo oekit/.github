@@ -1,0 +1,73 @@
+name: CodeQL Go (shared)
+
+# oekit org 统一 Go 静态安全分析（reusable workflow，oekit/oekit#388）。
+# 设计原则：
+#   - 仅 schedule + workflow_dispatch 触发（由调用方仓的 .github/workflows/codeql.yml
+#     声明），绝不进 PR 门禁，避免外部查询集升级造成全矩阵 PR 慢性红；
+#   - 默认使用 security-extended 套件，通过 manual 模式构建根模块及全部嵌套子模块，
+#     确保安全敏感原语（urlguard / jwt / secretx / logx / httpx 等）完整入库分析。
+
+on:
+  workflow_call:
+    inputs:
+      go-version:
+        description: 'Go 版本（setup-go 语义，如 1.26）'
+        required: false
+        type: string
+        default: '1.26'
+      queries:
+        description: 'CodeQL 查询套件（默认 security-extended）'
+        required: false
+        type: string
+        default: 'security-extended'
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    name: Analyze (go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go-version }}
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: go
+          build-mode: manual
+          queries: ${{ inputs.queries }}
+
+      - name: Build Go modules (root + nested)
+        shell: bash
+        run: |
+          set -euo pipefail
+          GOWORK=off go build ./...
+          while IFS= read -r mod; do
+            dir=$(dirname "$mod")
+            [ "$dir" = "." ] && continue
+            case "$dir" in
+              ./vendor/*|./third_party/*|./testdata/*|./examples/*|./.git/*) continue ;;
+            esac
+            echo "::group::go build ${dir#./}"
+            (cd "$dir" && GOWORK=off go build ./...)
+            echo "::endgroup::"
+          done < <(find . -name go.mod -not -path './.git/*' | sort)
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:go"
