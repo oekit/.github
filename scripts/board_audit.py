@@ -224,7 +224,17 @@ def _num_eq(v, want: float) -> bool:
 
 # #1 Module 字段里允许出现、但不属于矩阵模块的选项（基建仓 + 兜底）。
 # 字段选项与矩阵/基建的对账门禁见 check_module_options（#67）。
-EXTRA_MODULE_OPTIONS = {"meta", "matrix-tools", ".github", "oekit", "oekit.github.io"}
+#
+# ⚠️ **kitex-examples**：原矩阵模块，2026-11 退出矩阵（matrix.py 的 MODULES 里没有了），
+# 但**仓还在、仍有 open issue**（实测 #1 上 3 行用它标值）⇒
+#   * 它属于「矩阵外的仓」，与 matrix-tools / .github / oekit 同类 ⇒ **显式登记**；
+#   * 版本大盘（#2）上它的**版本行**则不属于矩阵 ⇒ 那条行由一次性清理删掉。
+# ⇒ 两块盘的口径不同不是矛盾：#1 标的是「这条 issue 属于哪个仓」，
+#    #2 标的是「矩阵里有哪些模块及其版本」。
+EXTRA_MODULE_OPTIONS = {
+    "meta", "matrix-tools", ".github", "oekit", "oekit.github.io",
+    "kitex-examples",
+}
 
 
 def check_module_options(fields: dict) -> list[str]:
