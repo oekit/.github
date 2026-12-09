@@ -148,16 +148,75 @@ PINNED_GROUPS: dict[int, dict[str, str]] = {
 # ⚠️ **只认瞬时**，不能把真错误也重试（404 资源不存在、403 权限不足、
 # 认证失败 —— 重试只是白等，还把真信号埋成「重试后仍失败」）。
 # ⇒ 404 / 401 / 403 一律**不重试**。
-TRANSIENT_RE = re.compile(
-    r"HTTP\s*5\d\d|"                       # 5xx 状态码（含 502/503/504）
-    r"\b5\d\d\b|"                          # 裸 5xx（gh 某些路径不带 HTTP 前缀）
-    r"timed out|timeout|timeout out|"
-    r"couldn't respond to your request in time|"
-    r"connection reset|connection refused|temporarily unavailable|"
-    r"secondary rate limit|abuse detection|"
-    r"(?:\bunexpected\s+)?\bEOF\b",
-    re.I,
+# ---- 瞬时口径：**与 matrix-tools/scripts/ghsafe.py 的 TRANSIENT_RE 对齐** ----
+#
+# 拆成两段是刻意的（跨仓一致性判据见 scripts/transient_parity.py）：
+#   * TRANSIENT_BASE_RE —— **与 ghsafe 逐字节相同**的共享口径。
+#     判据直接比两边的字符串是否**逐字节相同**（不是「语义等价」「差不多」）。
+#   * TRANSIENT_EXTRA_RE —— 本仓额外认的形态（都是「更该重试」的方向）。
+#     ghsafe 未认 ⇒ 这几条上两边判定会不同 ⇒ 已在 TRANSIENT_KNOWN_DIFFS 里钉死。
+#
+# ⚠️ BASE 里**必须**含 `rate limit`：主配额耗尽的报文是
+#    「gh: API rate limit already exceeded for user ID 30000714.」
+#    （2026-12-09 实测：12 个仓 main 的「即时入板」全红，红因一致）
+#    —— 只认 "secondary rate limit" 会把它判成**非瞬时** ⇒ 不重试、直接红。
+TRANSIENT_BASE_RE = (
+    r"rate limit|abuse detection|secondary rate|abuse|"
+    r"\b5\d\d\b|timed out|timeout|connection reset|connection refused|"
+    r"temporarily unavailable|(?:\bunexpected\s+)?\bEOF\b"
 )
+TRANSIENT_EXTRA_RE = r"couldn't respond to your request in time"
+TRANSIENT_RE = re.compile(TRANSIENT_BASE_RE + "|" + TRANSIENT_EXTRA_RE, re.I)
+
+# 跨仓共享用例表：**两份实现（.github 的 sync-projects.py 与 matrix-tools 的
+# ghsafe.py）必须给出同一判定**的那些形态。
+# 判据：scripts/transient_parity.py 拿这张表去跑两边的实现，逐条比对。
+# 表里只放 GitHub 的**真实报文形态**——不写会变的值（URL、ID、仓名都不进表）。
+TRANSIENT_SHARED_CASES: list[tuple[str, bool]] = [
+    # 主配额耗尽（2026-12-09 真实现场：12 仓 main 的「即时入板」全红，红因一致）
+    ("gh: API rate limit already exceeded for user ID 30000714.", True),
+    ("gh: API rate limit exceeded for installation ID 12345.", True),
+    # 次配额
+    ("gh: You have exceeded a secondary rate limit.", True),
+    ("gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", True),
+    # 滥用检测
+    ("gh: abuse detection mechanism triggered", True),
+    # 5xx（裸状态码与带 HTTP 前缀两种形态）
+    ("gh: HTTP 500", True),
+    ("gh: HTTP 502", True),
+    ("gh: HTTP 503", True),
+    ("gh: HTTP 504", True),
+    ("gh: We couldn't respond to your request in time. Sorry about that. (HTTP 504)", True),
+    # 超时 / 连接
+    ("gh: timed out waiting for response", True),
+    ("gh: connection reset by peer", True),
+    ("gh: connection refused", True),
+    # EOF（两种真实格式都要覆盖）
+    ('gh: failed to get run: Get "https://api.github.com/x": EOF', True),
+    ("gh: unexpected EOF", True),
+    # 真错：必须**不**重试
+    ("gh: HTTP 404: Not Found (HTTP 404)", False),
+    ("gh: HTTP 401: Bad credentials", False),
+    ("gh: HTTP 403: Resource not accessible by integration", False),
+    ("gh: HTTP 422: Validation Failed", False),
+    ("To get started with GitHub CLI, please run: gh auth login", False),
+    ("", False),
+]
+
+# 已知的**有意**差异：这两条上两份实现判定不同，方向已钉死。
+# 判据要求「差异仍然存在且方向不变」——差异消失了也要红（那时该把它挪进共享表）。
+# 每条 = (报文, ghsafe 的判定, sync-projects 的判定)。
+TRANSIENT_KNOWN_DIFFS: list[tuple[str, bool, bool]] = [
+    # ① GitHub 的自然语言超时文案（不带状态码）：ghsafe 没认 ⇒ 判不瞬时；
+    #    本仓认 ⇒ 判瞬时。方向：**更该重试**（多认不会把真错当瞬时）。
+    ("gh: We couldn't respond to your request in time. Sorry about that. "
+     "Please try resubmitting your request and contact us if the problem persists.",
+     False, True),
+    # ② 404 报文里混进了 5xx 样数字（GraphQL 报错常回显字段 ID）：
+    #    ghsafe 只看 TRANSIENT_RE ⇒ 命中 "500" ⇒ 判瞬时；
+    #    本仓多一层「明确不可重试状态码」守卫 ⇒ 判不瞬时。方向：**更保守**。
+    ("gh: HTTP 404: Not Found (field 500 not found)", True, False),
+]
 
 # 明确**不可重试**的状态码（即便报文里同时出现了别的瞬时特征词）。
 # 403 也可能是 secondary rate limit 的一部分，故不硬排除 403，改为看报文。
@@ -172,8 +231,9 @@ GH_BACKOFF = 2.0
 def _is_transient(detail: str) -> bool:
     """判断 gh 的报错文本是不是**瞬时**故障（该重试）。
 
-    口径与 matrix-tools/scripts/ghsafe.py 的 TRANSIENT_RE 保持一致，
-    避免两个仓对「什么算瞬时」有两套标准。
+    口径与 matrix-tools/scripts/ghsafe.py 的 TRANSIENT_RE **逐条对齐**：
+    共享口径（TRANSIENT_BASE_RE）与 ghsafe **逐字节相同**，跨仓一致性由
+    scripts/transient_parity.py 核验（不是注释里的承诺，是可核验的事实）。
     """
     if not detail:
         return False
@@ -258,6 +318,47 @@ def gql(query: str, **variables: str) -> dict:
     return data["data"]
 
 
+def gql_tolerant(query: str, variables: dict) -> dict:
+    """跑 GraphQL 并**容忍 errors**（只要 data 在就算成功）；带瞬时重试。
+
+    为什么需要：`issue(number:N)` 对一个 **PR** 编号会**报错**
+    （"Could not resolve to an Issue"）而不是返回 null ⇒ 同时查 issue 与
+    pullRequest 的查询必然带 errors ⇒ 严格版 `gql()` 会把整条查询判失败
+    ⇒ PR 一条都读不到（board_query.py 早就踩过同一个坑）。
+    ⇒ 这里只认「data 字段在不在」，errors 忽略；data 整个缺失才算读不到。
+
+    ⚠️ `gh api graphql` 带 errors 时**退出码非 0**，但 stdout 里仍有完整 JSON
+    ⇒ 不能拿 returncode 判失败，只看 stdout 有没有可解析的 data。
+    """
+    args = ["api", "graphql", "-f", f"query={query}"]
+    for k, v in variables.items():
+        is_int = isinstance(v, int) and not isinstance(v, bool)
+        args += ["-F", f"{k}={v}"] if is_int else ["-f", f"{k}={v}"]
+    last_detail = ""
+    for i in range(GH_TRIES):
+        p = subprocess.run(["gh", *args], capture_output=True, text=True)
+        raw = (p.stdout or "").strip()
+        bits = [(p.stderr or "").strip()]
+        if raw:
+            try:
+                doc = json.loads(raw)
+            except json.JSONDecodeError:
+                doc = None
+            if isinstance(doc, dict) and isinstance(doc.get("data"), dict):
+                return doc["data"]
+            bits.append(json.dumps((doc or {}).get("errors"), ensure_ascii=False)[:300])
+        last_detail = " ".join(b for b in bits if b)
+        if not _is_transient(last_detail):
+            break
+        if i + 1 < GH_TRIES:
+            print(
+                f"  · gh 瞬时故障（{last_detail[:120]}），{GH_BACKOFF * (i + 1):.0f}s 后重试",
+                file=sys.stderr,
+            )
+            time.sleep(GH_BACKOFF * (i + 1))
+    raise RuntimeError(
+        f"gh api graphql 失败（exit {p.returncode}）：{last_detail[:800] or '(无输出)'}"
+    )
 def gh_json(argv: list[str]) -> object:
     out = _gh_run(argv)
     return json.loads(out) if out.strip() else None
@@ -2310,34 +2411,162 @@ def sync_health_board(apply: bool) -> None:
 # ---------------------------------------------------------------------------
 
 
+# 「入板一条」需要的**最小读面**：一次 GraphQL 往返同时取
+#   ① 项目 id + 字段元数据（field_id / option_id）——写字段要用；
+#   ② 这条 issue/PR 自己的 projectItems（**权威读路径**：不滞后、不漏行）。
+#
+# 为什么合成一次查询：拆成两次就是两次 GraphQL 往返，而「入板一条」的往返
+# 预算只有 3 次（见 LINK_BUDGET 与 #72 验收判据）。
+#
+# ⚠️ 查询里同时挂 issue 与 pullRequest 两个别名：GitHub 里 issue 与 PR 是
+# **两种类型**，对 PR 编号查 issue 会**报错**而不是返回 null ⇒ 严格版 gql
+# 会把整条查询判失败 ⇒ PR 一条都读不到 ⇒ 这里走容忍 errors 的 gql_tolerant。
+Q_LINK_CONTEXT = """query($org: String!, $number: Int!, $owner: String!, $repo: String!, $item: Int!) {
+  organization(login: $org) {
+    projectV2(number: $number) {
+      id
+      fields(first: 50) {
+        nodes {
+          ... on ProjectV2Field { id name }
+          ... on ProjectV2SingleSelectField { id name options { id name } }
+        }
+      }
+    }
+  }
+  repository(owner: $owner, name: $repo) {
+    asIssue: issue(number: $item) {
+      number
+      projectItems(first: 20) {
+        nodes {
+          id
+          project { id number title }
+          fieldValues(first: 20) {
+            nodes {
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                field { ... on ProjectV2FieldCommon { name } }
+              }
+            }
+          }
+        }
+      }
+    }
+    asPR: pullRequest(number: $item) {
+      number
+      projectItems(first: 20) {
+        nodes {
+          id
+          project { id number title }
+          fieldValues(first: 20) {
+            nodes {
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                field { ... on ProjectV2FieldCommon { name } }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"""
+
+
+def link_context(repo: str, num: int, project_number: int) -> dict:
+    """一次 GraphQL 往返取齐「入板一条」需要的读面。
+
+    返回 {"project_id": str, "fields": {字段名: 字段元数据}, "item": {...} | None}
+    - item 为 None ⇒ 这条**不在这块板上**（读到了，不是「读不到」）。
+    """
+    owner, _, name = repo.partition("/")
+    data = gql_tolerant(
+        Q_LINK_CONTEXT,
+        {
+            "org": ORG,
+            "number": int(project_number),
+            "owner": owner,
+            "repo": name,
+            "item": int(num),
+        },
+    )
+    proj = ((data.get("organization") or {}).get("projectV2")) or {}
+    fields = {
+        f["name"]: f
+        for f in ((proj.get("fields") or {}).get("nodes") or [])
+        if isinstance(f, dict) and f.get("name")
+    }
+    rnode = data.get("repository") or {}
+    node = rnode.get("asIssue") or rnode.get("asPR") or {}
+    item = None
+    for it in ((node.get("projectItems") or {}).get("nodes") or []):
+        if not isinstance(it, dict):
+            continue
+        if ((it.get("project") or {}).get("number")) != project_number:
+            continue
+        item = {
+            "id": it.get("id"),
+            "fv": _load_board_query().parse_fields(it.get("fieldValues")),
+        }
+        break
+    return {"project_id": proj.get("id"), "fields": fields, "item": item}
+
+
+def set_fields_batch(pid: str, item_id: str, writes: list[tuple[str, str, str]]) -> None:
+    """一次 GraphQL 往返写多个单选字段（mutation 根字段带别名）。
+
+    为什么不能一条一个 mutation：每条 mutation 一次往返 ⇒「入板一条」要
+    3~5 次往返 ⇒ 配额开销随字段数线性增长（2026-12-09 实测 #72）。
+    GraphQL 的 mutation 根字段可以带别名 ⇒ 多条字段写合成**一次**请求。
+
+    writes: [(字段名, field_id, option_id), ...]
+    """
+    if not writes:
+        return
+    parts = []
+    for i, (_fname, field_id, option_id) in enumerate(writes):
+        parts.append(
+            f'  f{i}: updateProjectV2ItemFieldValue(input: {{'
+            f'projectId: "{pid}", itemId: "{item_id}", fieldId: "{field_id}", '
+            f'value: {{ singleSelectOptionId: "{option_id}" }}}}) '
+            f"{{ projectV2Item {{ id }} }}"
+        )
+    gql("mutation {\n" + "\n".join(parts) + "\n}")
+
+
 def link_item(url: str, state: str) -> None:
-    """把一条 issue/PR 立刻挂进对应大盘并写字段。state: open|closed|merged。"""
+    """把一条 issue/PR 立刻挂进对应大盘并写字段。state: open|closed|merged。
+
+    ⚠️ **不许全量拉板**（2026-12-09 实测事故，oekit/.github#72）：
+    旧写法 `proj = load_project(proj_num)` 会把整块板子**分页拉完**
+    （#4 PR 审查队列实测 7829 行 / 79 次 GraphQL 往返 / 79 个配额点 / 226 秒）
+    ⇒ 一次入板操作的配额开销随板子行数**线性增长** ⇒ 合并高峰
+    （实测 30 分钟内 12 仓 24 个 PR ≈ 48 次入板 ≈ 3800 点）
+    把全 org 共享 PAT 的 GraphQL 配额（每小时 5000 点）打穿
+    ⇒ 全 org 28 个仓的「即时入板」job 集体红。
+    ⇒ 现在只做 **O(1)** 次往返：
+      ① 一次查询同时取「项目 id + 字段元数据」与「这条自己的 projectItems」
+         （权威读路径，不滞后、不漏行）；
+      ② 写字段**一次** mutation 写完（别名并行）；
+      ③ 确实不在板上时**才**多一次 add mutation。
+    """
     repo, num, kind = parse_github_url(url)  # kind: issues|pulls
-    if kind == "pulls":
-        proj_num = PROJECT_PR
-    else:
-        proj_num = PROJECT_ISSUE
+    proj_num = PROJECT_PR if kind == "pulls" else PROJECT_ISSUE
 
     # 取 title 便于 Kind/Scope
     meta = gh_json(["api", f"repos/{repo}/{kind}/{num}"])
     title = (meta or {}).get("title") or ""
 
-    proj = load_project(proj_num)
-    by_url = {i["url"]: i for i in proj["items"] if i["url"]}
-    item = by_url.get(url)
-    if not item:
-        # ⚠️ `projectV2.items` 的分页读**会漏行**，且看板写入有**最终一致延迟**
-        # ⇒ 刚加进去的行可能读不到 ⇒ 误判成「不在板上」⇒ 去重复添加 ⇒
-        # GitHub 回 "Content already exists in this project" ⇒ 整轮 link 抛异常。
-        # ⇒ 先走**权威读路径**（issue/PR 自己的 projectItems，不滞后）复核一次。
-        item = authoritative_item(url, proj_num)
+    ctx = link_context(repo, num, proj_num)
+    proj_id = ctx["project_id"]
+    fields = ctx["fields"]
+    item = ctx["item"]
     if item:
         iid = item["id"]
         print(f"  = already on board {url}")
     else:
         print(f"  + add {url}")
         try:
-            iid = add_url(proj["id"], url)
+            iid = add_url(proj_id, url)
             item = {"url": url, "id": iid, "fv": {}}
         except Exception as exc:
             if not is_already_on_board(exc):
@@ -2356,34 +2585,37 @@ def link_item(url: str, state: str) -> None:
                 return
             iid = item["id"]
 
+    writes: list[tuple[str, str, str]] = []   # (字段名, field_id, option_id)
     if kind == "issues":
-        status_opts = opt_map(proj["fields"].get("Status"))
-        kind_opts = opt_map(proj["fields"].get("Kind"))
-        mod_opts = opt_map(proj["fields"].get("Module"))
+        status_opts = opt_map(fields.get("Status"))
+        kind_opts = opt_map(fields.get("Kind"))
+        mod_opts = opt_map(fields.get("Module"))
         cur_status = (item or {}).get("fv", {}).get("Status")
         want_status = want_issue_status(state, cur_status)
         want_kind = infer_kind(title)
         want_mod = infer_module(repo, title)
         if want_status in status_opts:
-            set_field(proj["id"], iid, proj["fields"]["Status"]["id"], option_id=status_opts[want_status])
+            writes.append(("Status", fields["Status"]["id"], status_opts[want_status]))
         if want_kind in kind_opts:
-            set_field(proj["id"], iid, proj["fields"]["Kind"]["id"], option_id=kind_opts[want_kind])
+            writes.append(("Kind", fields["Kind"]["id"], kind_opts[want_kind]))
         if want_mod in mod_opts:
-            set_field(proj["id"], iid, proj["fields"]["Module"]["id"], option_id=mod_opts[want_mod])
+            writes.append(("Module", fields["Module"]["id"], mod_opts[want_mod]))
         elif "meta" in mod_opts:
-            set_field(proj["id"], iid, proj["fields"]["Module"]["id"], option_id=mod_opts["meta"])
+            writes.append(("Module", fields["Module"]["id"], mod_opts["meta"]))
+        set_fields_batch(proj_id, iid, writes)
         print(f"  ✓ issue  status={want_status} kind={want_kind} mod={want_mod}  {title[:50]}")
     else:
-        review_opts = opt_map(proj["fields"].get("Review"))
-        scope_opts = opt_map(proj["fields"].get("Scope"))
+        review_opts = opt_map(fields.get("Review"))
+        scope_opts = opt_map(fields.get("Scope"))
         cur_review = (item or {}).get("fv", {}).get("Review")
         want_rev = want_review(state, cur_review)
         want_scope = infer_scope(title)
         if want_rev in review_opts:
-            set_field(proj["id"], iid, proj["fields"]["Review"]["id"], option_id=review_opts[want_rev])
+            writes.append(("Review", fields["Review"]["id"], review_opts[want_rev]))
         if want_scope in scope_opts:
-            set_field(proj["id"], iid, proj["fields"]["Scope"]["id"], option_id=scope_opts[want_scope])
-        print(f"  ✓ pr     review={want_review} scope={want_scope}  {title[:50]}")
+            writes.append(("Scope", fields["Scope"]["id"], scope_opts[want_scope]))
+        set_fields_batch(proj_id, iid, writes)
+        print(f"  ✓ pr     review={want_rev} scope={want_scope}  {title[:50]}")
 
 
 def refresh_module(mod: str) -> None:
@@ -2971,8 +3203,12 @@ def _gh_call_sites_without_retry(tree: ast.AST) -> list[str]:
     return findings
 
 
-# 三个自带重试的函数（判据要放行它们自己内部的 subprocess 调用）。
-_RETRY_SAFE_FUNCS = {"_gh_run", "_gh_out", "module_exists", "gh_auth_ready"}
+# 五个自带重试的函数（判据要放行它们自己内部的 subprocess 调用）。
+# gql_tolerant 也自带瞬时重试：它必须容忍 GraphQL 的 errors（对 PR 查 issue
+# 会报错）⇒ 不能走 _gh_run 那条「退出码非 0 即失败」的通道。
+_RETRY_SAFE_FUNCS = {
+    "_gh_run", "_gh_out", "module_exists", "gh_auth_ready", "gql_tolerant",
+}
 
 
 def _argv_literals(call: ast.Call) -> list[str] | None:
@@ -3028,7 +3264,7 @@ _LINK_PROBE_URL = "https://github.com/oekit/pkg/pull/113"
 def _probe_link_item(
     mod,
     *,
-    board_has_row: bool,
+    context_has_row: bool,
     add_error: str | None,
     authoritative_row: bool,
 ) -> tuple[str, dict]:
@@ -3042,25 +3278,30 @@ def _probe_link_item(
     "Content already exists in this project" ⇒ 整轮 link 抛异常、job 红了
     （2026-11-02 实测：oekit/oekit run#41383918665）。
     ⇒ 这道判据必须能**复刻那个现场**，并证明 link 不再因此抛异常。
+
+    ⚠️ 2026-12-10（#72）：实现换成「一次合成读（link_context）」+「一次批量写
+    （set_fields_batch）」⇒ 这里要桩的是**新**的接缝。
+    继续桩旧接缝（load_project / authoritative_items / set_field）会让判据
+    **测不到真实路径**——桩没被调用 ⇒ 计数全是 0 ⇒ 判据变成摆设（假绿）。
     """
-    calls = {"add": 0, "set": 0, "auth": 0}
+    calls = {"add": 0, "set": 0, "auth": 0, "ctx": 0}
     url = _LINK_PROBE_URL
 
-    def fake_load_project(number):
-        return {
-            "id": "PVT_FAKE",
-            "fields": {
-                "Review": {
-                    "id": "F-REVIEW",
-                    "options": [{"id": "O-MERGED", "name": "已合入"}],
-                },
-                "Scope": {
-                    "id": "F-SCOPE",
-                    "options": [{"id": "O-FEAT", "name": "feat"}],
-                },
-            },
-            "items": [{"id": "ITEM-1", "url": url, "fv": {}}] if board_has_row else [],
-        }
+    probe_fields = {
+        "Review": {
+            "id": "F-REVIEW",
+            "options": [{"id": "O-MERGED", "name": "已合入"}],
+        },
+        "Scope": {
+            "id": "F-SCOPE",
+            "options": [{"id": "O-FEAT", "name": "feat"}],
+        },
+    }
+
+    def fake_link_context(repo, num, project_number):
+        calls["ctx"] += 1
+        item = {"id": "ITEM-1", "fv": {}} if context_has_row else None
+        return {"project_id": "PVT_FAKE", "fields": probe_fields, "item": item}
 
     def fake_gh_json(argv):
         return {"title": "feat(shellx): add POSIX shell quoting primitive"}
@@ -3071,25 +3312,22 @@ def _probe_link_item(
             raise RuntimeError(f"gh api graphql 失败（exit 1）：{add_error}")
         return "ITEM-NEW"
 
-    def fake_set_field(pid, item_id, field_id, **kw):
+    def fake_set_fields_batch(pid, item_id, writes):
         calls["set"] += 1
 
-    def fake_authoritative_items(urls, project_number):
+    def fake_authoritative_item(u, project_number):
         calls["auth"] += 1
         if not authoritative_row:
-            return {}
-        return {
-            u: {"item_id": "ITEM-AUTH", "fields": {"Review": "已合入"}}
-            for u in urls
-        }
+            return None
+        return {"url": u, "id": "ITEM-AUTH", "fv": {"Review": "已合入"}}
 
     saved = {}
     for name, fn in (
-        ("load_project", fake_load_project),
+        ("link_context", fake_link_context),
         ("gh_json", fake_gh_json),
         ("add_url", fake_add_url),
-        ("set_field", fake_set_field),
-        ("authoritative_items", fake_authoritative_items),
+        ("set_fields_batch", fake_set_fields_batch),
+        ("authoritative_item", fake_authoritative_item),
     ):
         saved[name] = getattr(mod, name)
         setattr(mod, name, fn)
@@ -3118,52 +3356,56 @@ def _link_idempotency_failures(mod) -> list[str]:
     if mod.is_already_on_board(RuntimeError("gh: Bad credentials")):
         fails.append("is_already_on_board 把真错当成了幂等信号（容错变成了吞错）")
 
-    # ② 现场复刻：板面读不到刚加的行、权威路径读得到 ⇒ 不该再重复添加，且不许抛
+    # ② 已在板上 ⇒ 不重复添加，且要写字段
     res, calls = _probe_link_item(
-        mod, board_has_row=False, add_error=None, authoritative_row=True
+        mod, context_has_row=True, add_error=None, authoritative_row=True
     )
     if res != "ok":
-        fails.append("link_item 在「板面漏读、权威路径确认在板上」时抛了异常")
-    if calls["auth"] == 0:
-        fails.append("link_item 没有走权威读路径复核 ⇒ 漏读时只能靠抛异常收场")
+        fails.append("link_item 在「已在板上」时抛了异常")
     if calls["add"] != 0:
-        fails.append("link_item 在权威路径已确认在板上时仍去重复添加")
+        fails.append("link_item 在「已在板上」时仍去重复添加")
     if calls["set"] == 0:
-        fails.append("link_item 在恢复路径上没写字段 ⇒ PR 的 Review/Scope 刷不上")
+        fails.append("link_item 在「已在板上」时没写字段 ⇒ PR 的 Review/Scope 刷不上")
 
-    # ③ 现场复刻：板面与权威路径**都**读不到 + add_url 回 already exists ⇒ 不许抛
+    # ③ 现场复刻：读面滞后 + add 撞 already exists + 复核看得到
+    #    ⇒ 不许抛，且必须把行 id 取回来并补写字段
     res, calls = _probe_link_item(
         mod,
-        board_has_row=False,
+        context_has_row=False,
         add_error="gh: Content already exists in this project",
-        authoritative_row=False,
+        authoritative_row=True,
     )
     if res != "ok":
         fails.append(
             "link_item 在「already exists」时仍抛异常 ⇒ 全 org 各仓的「即时入板」"
             "job 会假红（2026-11-02 实测 oekit/oekit run#41383918665）"
         )
+    if calls["auth"] == 0:
+        fails.append("link_item 撞 already exists 后没有走权威复核 ⇒ 取不回行 id")
+    if calls["set"] == 0:
+        fails.append("link_item 在恢复路径上没写字段 ⇒ PR 的 Review/Scope 刷不上")
 
-    # ④ 真错仍必须抛（不许把容错变成吞错）
+    # ④ 撞 already exists 且复核也读不到 ⇒ 不许抛（跳过本轮字段刷新即可）
     res, _ = _probe_link_item(
-        mod, board_has_row=False, add_error="gh: Bad credentials",
+        mod,
+        context_has_row=False,
+        add_error="gh: Content already exists in this project",
+        authoritative_row=False,
+    )
+    if res != "ok":
+        fails.append("link_item 在「already exists 且复核读不到」时仍抛异常 ⇒ 假红")
+
+    # ⑤ 真错仍必须抛（不许把容错变成吞错）
+    res, _ = _probe_link_item(
+        mod, context_has_row=False, add_error="gh: Bad credentials",
         authoritative_row=False,
     )
     if res != "raised":
         fails.append("link_item 把真错也吞了 ⇒ 容错变成了吞错")
 
-    # ⑤ 板面已可见 ⇒ 不重复添加
-    res, calls = _probe_link_item(
-        mod, board_has_row=True, add_error=None, authoritative_row=True
-    )
-    if res != "ok":
-        fails.append("link_item 在板面已可见时抛了异常")
-    if calls["add"] != 0:
-        fails.append("link_item 在板面已可见时仍去重复添加")
-
     # ⑥ 全新条目 ⇒ 加进去并写字段
     res, calls = _probe_link_item(
-        mod, board_has_row=False, add_error=None, authoritative_row=False
+        mod, context_has_row=False, add_error=None, authoritative_row=False
     )
     if res != "ok":
         fails.append("link_item 在新增条目时抛了异常")
@@ -3174,6 +3416,241 @@ def _link_idempotency_failures(mod) -> list[str]:
     if calls["set"] == 0:
         fails.append("link_item 新增条目后没写字段")
 
+    return fails
+
+
+# ------------------------------------------------------------------
+# 判据 B：单次 --link 的 GraphQL 往返预算（2026-12-09 实测事故，#72）
+# ------------------------------------------------------------------
+#
+# 为什么要有这道：旧实现为了写**一条**的字段，把整块 #4 PR 审查队列
+# （实测 7829 行）分页拉完 ⇒ 79 次 GraphQL 往返 / 79 个配额点 / 226 秒。
+# 一次入板的开销随板子行数**线性增长** ⇒ 合并高峰（48 次入板 ≈ 3800 点）
+# 把每小时 5000 点的共享配额打穿 ⇒ 全 org 28 个仓的「即时入板」集体红。
+#
+# 预算：常态（新增 / 已在板上）都不得超过 LINK_BUDGET 次 GraphQL 往返。
+LINK_BUDGET = 3
+# 「add 撞 already exists」的兜底路径要多读一次（把行 id 取回来）⇒ 4 次。
+LINK_BUDGET_RACE = 4
+
+_PROBE_TITLE = "feat(shellx): add POSIX shell quoting primitive"
+
+_PROBE_FIELDS = [
+    {"id": "F-STATUS", "name": "Status",
+     "options": [{"id": "O-TODO", "name": "Todo"},
+                 {"id": "O-PROG", "name": "In Progress"},
+                 {"id": "O-DONE", "name": "Done"}]},
+    {"id": "F-KIND", "name": "Kind",
+     "options": [{"id": "O-FEAT", "name": "feat"},
+                 {"id": "O-BUG", "name": "Bug"}]},
+    {"id": "F-MOD", "name": "Module",
+     "options": [{"id": "O-CORE", "name": "core"},
+                 {"id": "O-META", "name": "meta"}]},
+    {"id": "F-REVIEW", "name": "Review",
+     "options": [{"id": "O-MERGED", "name": "已合入"},
+                 {"id": "O-LOOKING", "name": "审阅中"}]},
+    {"id": "F-SCOPE", "name": "Scope",
+     "options": [{"id": "O-SCOPE", "name": "feat"}]},
+]
+
+
+def _probe_item_nodes(pnum: int, on_board: bool) -> list:
+    """探针用的板面条目（权威读路径的形状：project + fieldValues）。"""
+    if not on_board:
+        return []
+    return [{"id": "ITEM-ON-BOARD",
+             "project": {"id": "PVT_FAKE", "number": pnum, "title": "fake board"},
+             "fieldValues": {"nodes": [{"name": "已合入",
+                                        "field": {"name": "Review"}}]}}]
+
+
+def _probe_link_context(pnum: int, on_board: bool) -> dict:
+    """link_context 合成查询的应答（PR 形态：asIssue 为 null，asPR 有数据）。"""
+    return {"data": {
+        "organization": {"projectV2": {"id": "PVT_FAKE",
+                                       "fields": {"nodes": _PROBE_FIELDS}}},
+        "repository": {"asIssue": None,
+                       "asPR": {"number": 113,
+                                "projectItems": {"nodes": _probe_item_nodes(pnum, on_board)}}}}}
+
+
+def _probe_authoritative(pnum: int, on_board: bool) -> dict:
+    """board_query 权威读查询的应答（只有 projectItems，没有 projectV2）。"""
+    return {"data": {"repository": {"asIssue": None,
+                                    "asPR": {"number": 113,
+                                             "projectItems": {"nodes": _probe_item_nodes(pnum, on_board)}}}}}
+
+
+def _probe_board_page(cursor: str, pnum: int, rows: int, page_size: int = 100) -> dict:
+    """旧的 load_project 全量拉板的应答：按游标分页把 rows 行吐完。
+
+    为什么必须能复刻它：**变异自证**要把 link_item 退回全量拉板，
+    判据只有在这条路上真的发出 79 次请求，才算证明「有牙齿」。
+    """
+    page = int(cursor.rsplit("_", 1)[-1]) if cursor else 1
+    total_pages = (rows + page_size - 1) // page_size
+    nodes = []
+    for i in range(page_size):
+        idx = (page - 1) * page_size + i
+        if idx >= rows:
+            break
+        nodes.append({
+            "id": f"ITEM-{idx}", "type": "ISSUE",
+            "content": {"number": idx,
+                        "url": f"https://github.com/oekit/pkg/pull/{idx}",
+                        "state": "open", "title": f"row {idx}",
+                        "createdAt": "2026-01-01T00:00:00Z",
+                        "repository": {"nameWithOwner": "oekit/pkg"}},
+            "fieldValues": {"nodes": []},
+        })
+    return {"data": {"organization": {"projectV2": {
+        "id": "PVT_FAKE",
+        "fields": {"nodes": _PROBE_FIELDS},
+        "items": {"pageInfo": {"hasNextPage": page < total_pages,
+                               "endCursor": f"cursor_{page + 1}"},
+                  "nodes": nodes}}}}}
+
+
+def _fake_gh_run_factory(*, on_board: bool, board_rows: int = 7829):
+    """造一个假的 subprocess.run，模拟 gh 对入板路径各类查询的应答。
+
+    返回 (fake_run, calls)；calls["graphql"] = 发出去的 GraphQL 请求数
+    （配额就是按这个计的 ⇒ 必须数**请求数**，不是「函数调用数」）。
+
+    为什么打桩在 subprocess.run 而不是另造一个假 gh 二进制：
+    board_query.py 是在 importlib 里加载的，但 subprocess 是**同一个模块对象**
+    ⇒ 打桩一次，两边都覆盖。
+    """
+    calls = {"total": 0, "graphql": 0}
+
+    def _var(args, name):
+        for i, a in enumerate(args):
+            if a in ("-f", "-F") and i + 1 < len(args):
+                k, _, v = args[i + 1].partition("=")
+                if k == name:
+                    return v
+        return ""
+
+    def fake_run(argv, *a, **kw):
+        # ⚠️ argv 的形态是 ["gh", "api", "graphql", "-f", "query=..."]——
+        #    下标从 gh 起算（早先按 ["api", ...] 算 ⇒ 计数器恒为 0 ⇒ 判据形同虚设）。
+        args = list(argv)
+        calls["total"] += 1
+        is_gh_api = len(args) >= 3 and args[0] == "gh" and args[1] == "api"
+        is_gql = is_gh_api and args[2] == "graphql"
+        if is_gql:
+            calls["graphql"] += 1
+        # --- REST：取 title / node_id ---
+        if is_gh_api and not is_gql:
+            if args[2].startswith("repos/"):
+                if "--jq" in args:
+                    return subprocess.CompletedProcess(args, 0, "NODE_FAKE", "")
+                return subprocess.CompletedProcess(
+                    args, 0, json.dumps({"title": _PROBE_TITLE}), "")
+            return subprocess.CompletedProcess(args, 0, "{}", "")
+        # --- GraphQL ---
+        query = _var(args, "query")
+        raw_num = _var(args, "number")
+        pnum = int(raw_num) if raw_num.isdigit() else 4
+        if "items(first: 100" in query:
+            return subprocess.CompletedProcess(
+                args, 0,
+                json.dumps(_probe_board_page(_var(args, "cursor"), pnum, board_rows)), "")
+        if "projectV2" in query and "projectItems" in query:
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps(_probe_link_context(pnum, on_board), ensure_ascii=False), "")
+        if "projectItems" in query:
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps(_probe_authoritative(pnum, on_board), ensure_ascii=False), "")
+        if "addProjectV2ItemById" in query:
+            return subprocess.CompletedProcess(
+                args, 0,
+                json.dumps({"data": {"addProjectV2ItemById": {"item": {"id": "ITEM-NEW"}}}}), "")
+        return subprocess.CompletedProcess(args, 0, json.dumps({"data": {}}), "")
+
+    return fake_run, calls
+
+
+def _probe_link_roundtrips(mod, *, on_board: bool, board_rows: int = 7829) -> tuple[int, str]:
+    """复刻「板面 7829 行」下的入板路径 ⇒ (GraphQL 往返数, 错误信息)。
+
+    板面行数只影响**旧实现**（它分页拉全板）；新实现不读板面 ⇒ 行数无关。
+    """
+    import subprocess as _sp
+
+    fake_run, calls = _fake_gh_run_factory(on_board=on_board, board_rows=board_rows)
+    old_run = _sp.run
+    _sp.run = fake_run
+    cur = sys.modules.get(__name__)
+    targets = {id(mod): mod}
+    if cur is not None:
+        targets[id(cur)] = cur
+    saved = {}
+    for m in targets.values():
+        if hasattr(m, "GH_BACKOFF"):
+            saved[id(m)] = m.GH_BACKOFF
+            m.GH_BACKOFF = 0.01
+    err = ""
+    try:
+        mod.link_item("https://github.com/oekit/pkg/pull/113", "merged")
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+    finally:
+        _sp.run = old_run
+        for m in targets.values():
+            if id(m) in saved:
+                m.GH_BACKOFF = saved[id(m)]
+    return calls["graphql"], err
+
+
+def _link_quota_failures(mod) -> list[str]:
+    """--link 的 GraphQL 往返预算判据（可在**任意** module 上跑——变异自证要靠它跑变异体）。"""
+    fails: list[str] = []
+
+    # ① 已在板上（PR「开→合」的典型现场：合入事件先到、板面已有那行）
+    calls, err = _probe_link_roundtrips(mod, on_board=True)
+    if err:
+        fails.append(f"--link（已在板上）跑挂了：{err}")
+    if calls > LINK_BUDGET:
+        fails.append(
+            f"--link（已在板上）用了 {calls} 次 GraphQL 往返，超过预算 {LINK_BUDGET}"
+            "——入板开销随板子行数线性增长 ⇒ 合并高峰会打穿共享配额（#72）"
+        )
+
+    # ② 新增条目（不在板上 ⇒ 要多一次 add mutation）
+    calls, err = _probe_link_roundtrips(mod, on_board=False)
+    if err:
+        fails.append(f"--link（新增条目）跑挂了：{err}")
+    if calls > LINK_BUDGET:
+        fails.append(
+            f"--link（新增条目）用了 {calls} 次 GraphQL 往返，超过预算 {LINK_BUDGET}"
+        )
+
+    return fails
+
+
+def _ast_function_calls(tree: ast.AST, fname: str, callee: str) -> list[int]:
+    """函数 fname 体内调用 callee 的行号列表（静态判据用）。"""
+    hits: list[int] = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.FunctionDef) and n.name == fname:
+            for c in ast.walk(n):
+                if isinstance(c, ast.Call) and getattr(c.func, "id", "") == callee:
+                    hits.append(c.lineno)
+    return hits
+
+
+def _transient_case_failures(mod) -> list[str]:
+    """瞬时口径判据（可在**任意** module 上跑——变异自证要靠它跑变异体）。
+
+    逐条跑共享用例表：主配额耗尽、5xx、超时、EOF 等必须判瞬时；
+    404 / 401 / 403 / 422 / 认证失败必须判**不**瞬时。
+    """
+    fails: list[str] = []
+    for text, want in mod.TRANSIENT_SHARED_CASES:
+        got = mod._is_transient(text)
+        if got != want:
+            fails.append(f"_is_transient({text[:60]!r}) = {got}，期望 {want}")
     return fails
 
 
@@ -3596,6 +4073,99 @@ def f():
             if not _mfails:
                 fails.append(
                     "反证失败：摘掉「already exists」的容错后判据没报错——"
+                    "这道门禁没有牙齿（判据失效）"
+                )
+
+    # 12) --link 的 GraphQL 往返预算（2026-12-09 实测事故，#72）
+    #     判据必须先跑（不是只在「绿的时候」才跑）——红的时候正是最需要它的时候。
+    fails.extend(_link_quota_failures(sys.modules[__name__]))
+
+    # 12a) 静态判据：--link 路径**不得**再全量拉板
+    #      （load_project 会把整块板子分页拉完 ⇒ 往返数随板子行数线性增长）。
+    try:
+        _tree12 = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    except SyntaxError as exc:
+        fails.append(f"脚本自身语法错误（判据 12a 用）：{exc}")
+    else:
+        _hits = _ast_function_calls(_tree12, "link_item", "load_project")
+        if _hits:
+            fails.append(
+                f"link_item 体内又出现了 load_project() 调用（第 {_hits} 行）"
+                "——那是全量拉板（实测 #4 板 79 次往返）⇒ 判据失效"
+            )
+
+    # 12b) 变异自证：把 link_item 退回「全量拉板」⇒ 判据必须转红。
+    #      否则这道门禁只是摆设——「判据全绿」只说明「绿的时候它会跑」。
+    _src12 = Path(__file__).read_text(encoding="utf-8")
+    _needle12 = "    ctx = link_context(repo, num, proj_num)\n"
+    if _needle12 not in _src12:
+        fails.append(
+            "变异样本构造失败：找不到 link_item 里的 link_context 调用片段"
+            "（判据与实现的耦合断了 ⇒ 这道门禁已失效）"
+        )
+    else:
+        _mutant12 = _src12.replace(
+            _needle12,
+            "    _full_board = load_project(proj_num)  # 变异：退回全量拉板\n" + _needle12,
+            1,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as _td:
+                _mp = Path(_td) / "sync_projects_mutant.py"
+                _mp.write_text(_mutant12, encoding="utf-8")
+                _bq = Path(__file__).resolve().parent / "board_query.py"
+                if _bq.exists():
+                    (Path(_td) / "board_query.py").write_text(
+                        _bq.read_text(encoding="utf-8"), encoding="utf-8")
+                _spec = importlib.util.spec_from_file_location(
+                    "sync_projects_mutant", _mp)
+                _mod = importlib.util.module_from_spec(_spec)
+                _spec.loader.exec_module(_mod)
+                _mfails = _link_quota_failures(_mod)
+        except Exception as exc:
+            fails.append(f"变异样本构造/加载失败：{exc}")
+        else:
+            if not _mfails:
+                fails.append(
+                    "反证失败：把 link_item 退回全量拉板后判据没报错——"
+                    "这道门禁没有牙齿（判据失效）"
+                )
+
+    # 13) 瞬时口径：主配额耗尽必须判瞬时（2026-12-09 真实现场）
+    #     —— 两份实现（sync-projects.py / matrix-tools 的 ghsafe.py）逐条一致，
+    #     跨仓那一半由 scripts/transient_parity.py 核验（点名两端）。
+    fails.extend(_transient_case_failures(sys.modules[__name__]))
+    if not _is_transient(
+        "gh: API rate limit already exceeded for user ID 30000714."
+    ):
+        fails.append(
+            "主配额耗尽报文没被判成瞬时 ⇒ 不重试、直接红"
+            "（2026-12-09 实测：12 仓 main 的「即时入板」全红，红因一致）"
+        )
+
+    # 13b) 变异自证：把 rate limit 从共享口径里抽掉 ⇒ 判据必须转红。
+    _src13 = Path(__file__).read_text(encoding="utf-8")
+    _needle13 = 'r"rate limit|abuse detection|secondary rate|abuse|"'
+    if _needle13 not in _src13:
+        fails.append("变异样本构造失败：找不到 TRANSIENT_BASE_RE 的共享口径片段")
+    else:
+        _mutant13 = _src13.replace(
+            _needle13, 'r"abuse detection|secondary rate|abuse|"', 1)
+        try:
+            with tempfile.TemporaryDirectory() as _td:
+                _mp = Path(_td) / "sync_projects_mutant.py"
+                _mp.write_text(_mutant13, encoding="utf-8")
+                _spec = importlib.util.spec_from_file_location(
+                    "sync_projects_mutant", _mp)
+                _mod = importlib.util.module_from_spec(_spec)
+                _spec.loader.exec_module(_mod)
+                _mfails = _transient_case_failures(_mod)
+        except Exception as exc:
+            fails.append(f"变异样本构造/加载失败：{exc}")
+        else:
+            if not _mfails:
+                fails.append(
+                    "反证失败：把 rate limit 从瞬时口径里抽掉后判据没报错——"
                     "这道门禁没有牙齿（判据失效）"
                 )
 
