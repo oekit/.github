@@ -227,6 +227,26 @@ NON_RETRYABLE_RE = re.compile(r"HTTP\s*(?:400|401|404|422)\b|\bnot found\b", re.
 GH_TRIES = 3
 GH_BACKOFF = 2.0
 
+# 限流类（主配额 / 次配额 / 滥用检测）报文明确要求「等几分钟再试」：
+# 实测 2026-12-18 21:17Z（大盘同步 run 50389510285）：
+#   `gh: HTTP 403: You have exceeded a secondary rate limit. Please wait a few
+#    minutes before you try again. For more on scraping`
+# 旧实现用 2s / 4s 退避 ⇒ 6 秒内就重撞两次仍 403 ⇒ 整轮同步红。
+# ⇒ 限流类单独给长退避（60s / 120s），其余瞬时故障仍走 GH_BACKOFF（2s / 4s）。
+GH_RATE_LIMIT_BACKOFF = 60.0
+RATE_LIMIT_RE = re.compile(r"rate limit|secondary rate|abuse detection", re.I)
+
+
+def _is_rate_limited(detail: str) -> bool:
+    return bool(detail) and bool(RATE_LIMIT_RE.search(detail))
+
+
+def _retry_wait(detail: str, attempt: int) -> float:
+    """第 attempt 次（0-based）失败后的等待秒数：限流类走长退避，其余走 GH_BACKOFF。"""
+    if _is_rate_limited(detail):
+        return GH_RATE_LIMIT_BACKOFF * (attempt + 1)
+    return GH_BACKOFF * (attempt + 1)
+
 
 def _is_transient(detail: str) -> bool:
     """判断 gh 的报错文本是不是**瞬时**故障（该重试）。
@@ -264,11 +284,12 @@ def _gh_run(argv: list[str]) -> str:
         if not _is_transient(last_detail):
             break
         if i + 1 < GH_TRIES:
+            wait = _retry_wait(last_detail, i)
             print(
-                f"  · gh 瞬时故障（{last_detail[:120]}），{GH_BACKOFF * (i + 1):.0f}s 后重试",
+                f"  · gh 瞬时故障（{last_detail[:120]}），{wait:.0f}s 后重试",
                 file=sys.stderr,
             )
-            time.sleep(GH_BACKOFF * (i + 1))
+            time.sleep(wait)
     raise RuntimeError(
         f"gh {' '.join(argv)} 失败（exit {p.returncode}）："
         f"{last_detail[:800] or '(无输出)'}"
@@ -293,11 +314,12 @@ def _gh_out(argv: list[str]) -> str:
         if not _is_transient(last_detail):
             break
         if i + 1 < GH_TRIES:
+            wait = _retry_wait(last_detail, i)
             print(
-                f"  · gh 瞬时故障（{last_detail[:120]}），{GH_BACKOFF * (i + 1):.0f}s 后重试",
+                f"  · gh 瞬时故障（{last_detail[:120]}），{wait:.0f}s 后重试",
                 file=sys.stderr,
             )
-            time.sleep(GH_BACKOFF * (i + 1))
+            time.sleep(wait)
     raise subprocess.CalledProcessError(
         p.returncode, ["gh", *argv], output=p.stdout, stderr=last_detail
     )
@@ -351,11 +373,12 @@ def gql_tolerant(query: str, variables: dict) -> dict:
         if not _is_transient(last_detail):
             break
         if i + 1 < GH_TRIES:
+            wait = _retry_wait(last_detail, i)
             print(
-                f"  · gh 瞬时故障（{last_detail[:120]}），{GH_BACKOFF * (i + 1):.0f}s 后重试",
+                f"  · gh 瞬时故障（{last_detail[:120]}），{wait:.0f}s 后重试",
                 file=sys.stderr,
             )
-            time.sleep(GH_BACKOFF * (i + 1))
+            time.sleep(wait)
     raise RuntimeError(
         f"gh api graphql 失败（exit {p.returncode}）：{last_detail[:800] or '(无输出)'}"
     )
@@ -1692,7 +1715,7 @@ def sync_pr_board(apply: bool, force_reorder: bool = False) -> None:
 # 副本兜底（CI 里只 checkout 了本仓），并且**比对两份是否一致**——不一致就显式
 # 告警，把「静默少数据」变成「显式漂移」。
 _FALLBACK_MODULES = [
-    "pkg", "concurrency", "logx", "core", "authx", "metrics", "tracing",
+    "pkg", "logx", "concurrency", "core", "authx", "metrics", "tracing",
     "registry", "gormx", "redisx", "etcdx", "data", "httpx", "network",
     "timertask", "middleware", "k8s", "nns", "nns-endpoint", "bootstrap",
     "hertz", "kitex", "workflow",
@@ -1881,7 +1904,7 @@ def module_exists(title: str) -> bool:
                   file=sys.stderr)
             return False
         if i + 1 < GH_TRIES:
-            time.sleep(GH_BACKOFF * (i + 1))
+            time.sleep(_retry_wait(detail, i))
     raise RuntimeError(
         f"探测 {title} 是否存在失败（瞬时故障重试 {GH_TRIES} 次仍失败）：{detail[:200]}"
     )
@@ -3144,6 +3167,64 @@ fi
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _probe_rate_limit_backoff() -> tuple | None:
+    """限流类瞬时故障的**长退避**探针（假 gh + 记录 time.sleep 实参）。
+
+    为什么单独一个探针：2026-12-18 21:17Z 实测 `gh search prs` 撞 secondary
+    rate limit（报文要求「等几分钟」），旧实现按 GH_BACKOFF 2s/4s 退避 ⇒ 6 秒内
+    就判耗尽 ⇒ 整轮「大盘同步」红。这道判据要证明：限流类报文真的等到了
+    GH_RATE_LIMIT_BACKOFF（≥60s），而不是走普通短退避。
+
+    假 gh：第 1 次吐 secondary rate limit、第 2 次成功。
+    返回 (输出, 调用次数, [每次等待秒数...], 是否抛错)；构造失败返回 None。
+    """
+    import os
+    import shutil
+    import tempfile
+
+    tmp = tempfile.mkdtemp(prefix="gh-ratelimit-probe-")
+    try:
+        counter = Path(tmp) / "calls"
+        body = f"""#!/bin/sh
+n=0
+if [ -f "{counter}" ]; then n=$(cat "{counter}"); fi
+n=$((n+1))
+echo "$n" > "{counter}"
+if [ "$n" = "1" ]; then
+  echo 'gh: HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. For more on scraping' >&2
+  exit 1
+fi
+echo OK
+"""
+        fake = Path(tmp) / "gh"
+        fake.write_text(body, encoding="utf-8")
+        fake.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{tmp}{os.pathsep}{old_path}"
+        waits: list[float] = []
+        real_sleep = time.sleep
+
+        def _fake_sleep(sec: float) -> None:
+            waits.append(sec)
+
+        raised = False
+        out: object = ""
+        try:
+            time.sleep = _fake_sleep
+            out = _gh_out(["api", "probe"])
+        except Exception:
+            raised = True
+        finally:
+            time.sleep = real_sleep
+            os.environ["PATH"] = old_path
+        calls = int(counter.read_text().strip()) if counter.exists() else 0
+        return (out, calls, waits, raised)
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _probe_module_exists_404() -> object:
     """假 gh 永远吐 404 ⇒ 跑 module_exists ⇒ 回它的**返回值**。
 
@@ -3985,6 +4066,26 @@ def f():
             fails.append(
                 f"非瞬时错误探针[{target}]：假 gh 被调用 {calls} 次，期望 1 次"
                 "（真错重试 = 白等，还把真信号埋成重试后仍失败）"
+            )
+
+    # 10c2) 限流类瞬时故障必须走**长退避**（2026-12-18 21:17Z 实测：secondary
+    #       rate limit 报文要求「Please wait a few minutes before you try again」，
+    #       旧实现 2s/4s 退避 ⇒ 立刻重撞仍 403 ⇒ 大盘同步整轮红）。
+    rl_probe = _probe_rate_limit_backoff()
+    if rl_probe is None:
+        fails.append("限流退避探针构造失败：无法在临时目录造出假 gh")
+    else:
+        _rl_out, _rl_calls, _rl_waits, _rl_raised = rl_probe
+        if _rl_raised or (_rl_out or "").strip() != "OK":
+            fails.append("限流退避探针：重试后没拿到结果")
+        if _rl_calls != 2:
+            fails.append(
+                f"限流退避探针：假 gh 被调用 {_rl_calls} 次，期望 2 次"
+            )
+        if not _rl_waits or min(_rl_waits) < GH_RATE_LIMIT_BACKOFF:
+            fails.append(
+                f"限流退避探针：等待 {_rl_waits!r} 秒，期望 >= {GH_RATE_LIMIT_BACKOFF}s"
+                "（对 secondary rate limit 用短退避 = 立刻重撞仍 403）"
             )
 
     # 10d) 瞬时错误耗尽重试后**必须抛**（不能静默吞掉）——静默吞 = 板面留旧值且无人知晓。
