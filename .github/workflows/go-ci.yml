@@ -196,7 +196,7 @@ jobs:
         run: python3 org-ci/scripts/version_line_check.py
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: ${{ inputs.golangci-lint-version }}
           args: --timeout 5m
